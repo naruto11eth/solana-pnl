@@ -1,0 +1,17 @@
+{
+  "name": "solana-pnl",
+  "version": "0.1.0",
+  "description": "Lowest-latency SOL balance-over-time solver using Helius getTransactionsForAddress",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "pnl": "tsx src/cli.ts",
+    "bench": "tsx bench/run.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.7.0",
+    "typescript": "^5.4.0"
+  }
+}
