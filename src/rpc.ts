@@ -21,20 +21,22 @@ import { URL } from 'node:url';
 //                           after every response. Cuts ~50–200ms per call
 //                           after the first one (TLS handshake reuse).
 //
-//   maxSockets=64         → allow up to 64 concurrent in-flight requests
-//                           to the same origin. Default is `Infinity` for
-//                           the global agent but the actual concurrency you
-//                           get depends on the implementation; pinning it
-//                           explicitly removes any doubt about parallel
-//                           queries from Promise.all actually running in
-//                           parallel.
+//   maxSockets=128        → allow up to 128 concurrent in-flight requests
+//                           to the same origin. Sized to match the upper
+//                           bound on adaptive segment count in pnl.ts so
+//                           the very first RTT-2 wave can fully saturate
+//                           the pool without queueing on itself. Default
+//                           is `Infinity` for the global agent but the
+//                           actual concurrency you get depends on the
+//                           implementation; pinning it explicitly removes
+//                           any doubt.
 //
 // keepAliveMsecs and maxFreeSockets keep the pool warm for follow-up calls.
 const httpsAgent = new Agent({
   keepAlive: true,
   keepAliveMsecs: 60_000,
-  maxSockets: 64,
-  maxFreeSockets: 16,
+  maxSockets: 128,
+  maxFreeSockets: 32,
   scheduling: 'fifo',
 });
 
