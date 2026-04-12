@@ -12,7 +12,7 @@
  */
 
 import { computePnl } from '../src/pnl.js';
-import { stats, resetStats } from '../src/rpc.js';
+import { stats, resetStats, prewarm } from '../src/rpc.js';
 
 interface TestCase {
   label: string;
@@ -71,6 +71,12 @@ async function main(): Promise<void> {
     `  Benchmarking ${cases.length} wallet(s) × ${runs} run(s) each`,
   );
   console.log('');
+
+  // Pre-warm the connection pool so run 1 doesn't pay the cold-start TLS
+  // handshake. Without this, the first measured run is consistently slower
+  // than the rest and drags the average up. The 2 sockets we open match
+  // the typical RTT 1 wave width (asc + desc bidirectional probe).
+  await prewarm(2);
 
   const allLatencies: number[] = [];
 
