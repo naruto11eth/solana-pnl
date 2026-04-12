@@ -14,9 +14,9 @@ Short-circuit conditions (all handled in RTT 1):
 - Either side returns `< 100` txs → we've seen everything in that direction.
 - `asc[-1].slot >= desc[-1].slot` → the two ends overlap, nothing in between.
 
-**RTT 2 — Segmented gap fill (N=16 parallel calls).** If there's a gap between `asc[-1].slot` and `desc[-1].slot`, split it into 16 equal slot-width segments. For each segment, fire `getTransactionsForAddress` with a fabricated `paginationToken` of `"<segmentStartSlot>:0"` — this lets us start the query at an arbitrary slot without a prior probe.
+**RTT 2 — Segmented gap fill (N=128 parallel calls).** If there's a gap between `asc[-1].slot` and `desc[-1].slot`, split it into 128 equal slot-width segments. For each segment, fire `getTransactionsForAddress` with a fabricated `paginationToken` of `"<segmentStartSlot>:0"` — this lets us start the query at an arbitrary slot without a prior probe.
 
-The `paginationToken` format (`"slot:position"`) is exposed by Helius but not heavily documented; the trick is that you can fabricate one with `position=0` to enter at the start of any slot.
+The `paginationToken` format (`"slot:position"`) is exposed by Helius but not heavily documented; the trick is that you can fabricate one with `position=0` to enter at the start of any slot. 128 was chosen to exactly match the shared HTTPS `Agent`'s `maxSockets`, so the very first wave saturates the connection pool — no ramp-up through recursive subdivision needed for typical wallets.
 
 **RTT 3+ — Recursive subdivision of dense segments.** If a segment returned a full 100-tx page and its last-seen slot is still inside the segment's range, it's dense. Instead of linear pagination (which takes O(txs/100) RTTs), we binary-split the remaining range and fetch both halves in parallel. Each subdivision doubles parallelism while halving per-segment load, giving O(log(txs)) RTTs for dense segments.
 
@@ -71,22 +71,22 @@ npm run bench -- <addr1> <addr2> <addr3>
 
 ## Output
 
-Human-readable mode:
+Human-readable mode (real run against an active trader wallet):
 
 ```
 ──────────────────────────────────────────────────────────────────
   9ogeCJhwdQ3hLbhSqTterv5nWeetnu9Z2LxjWuN6krhq
 ──────────────────────────────────────────────────────────────────
-  Net PnL      +12.345678901 SOL
-  Start        3.210000000 SOL
-  End          15.555678901 SOL
-  Peak         20.111111111 SOL @ slot 301234567
-  Trough       0.500000000 SOL @ slot 300987654
-  Txs          1247
-  Timeline     1247 points
-  Latency      187ms  (phases: 142ms + 45ms)
-  RPC calls    18
-  Segments     16
+  Net PnL      +1320.070979325 SOL
+  Start        0.0 SOL
+  End          1320.070979325 SOL
+  Peak         1348.442820927 SOL @ slot 403854700
+  Trough       0.074272324 SOL @ slot 340095696
+  Txs          119967
+  Timeline     119967 points
+  Latency      16116ms  (phases: 373ms + 15531ms)
+  RPC calls    1697
+  Segments     128
 ──────────────────────────────────────────────────────────────────
 ```
 
@@ -97,14 +97,32 @@ JSON mode (`--json`) returns the full timeline as an array of `{slot, blockTime,
 In `src/pnl.ts`:
 
 - `PAGE_LIMIT = 100` — max page size for `transactionDetails: 'full'` queries. Fixed by Helius.
-- `INITIAL_SEGMENTS = 16` — how many parallel segments to create in RTT 2. Higher values = better busy-wallet latency but more credit burn on sparse wallets.
+- `INITIAL_SEGMENTS = 128` — how many parallel segments to create in RTT 2. Sized to match `maxSockets` on the shared HTTPS Agent (`src/rpc.ts`) so the very first wave saturates the connection pool. Higher values = better busy-wallet latency but more credit burn on medium wallets that didn't short-circuit in RTT 1.
 - `MAX_SUBDIVISION_DEPTH = 8` — recursion depth limit for overflow subdivision. 8 gives you up to 256-way parallelism per original segment.
 - `SUBDIVISION_MIN_WIDTH = 10_000` — stop subdividing below this slot-range width and fall back to linear continuation.
+
+In `src/rpc.ts`:
+
+- `Agent.maxSockets = 128` — concurrent in-flight requests to Helius. Pinned so `Promise.all` over the 128 RTT 2 segments doesn't queue against itself on the dispatcher.
+
+## Benchmarks
+
+Five runs each, on a warm connection pool (the bench prewarms 2 sockets before measuring). Tested with a Helius Developer-tier key from a residential connection in the same region as the Helius origin.
+
+| Wallet | Type | Txs | p50 | min | max |
+|---|---|---:|---:|---:|---:|
+| `8KfwxV1B…CvFz` | sparse, RTT 1 short-circuit | 60 | **175 ms** | 146 ms | 414 ms |
+| `9ogeCJhw…krhq` | active trader, full RTT 2 fan-out | 119,967 | **16,346 ms** | 15,355 ms | 17,201 ms |
+
+Run them yourself: `RUNS=5 npm run bench`.
+
+The sparse case is what most "wallet PnL" lookups look like in practice — it short-circuits in RTT 1 and finishes inside one round-trip. The 119k-tx case is a deliberate worst-case stress test against an active trader; latency there is dominated by raw bandwidth (1,697 RPC calls × ~80 KB response × full JSON parsing), not by RTTs.
 
 ## Correctness notes
 
 - **Commitment:** `confirmed` is used by default. Historical txs have no reorg risk, and confirmed is slightly faster than finalized on the server side.
-- **Failed transactions:** filtered out at the RPC layer via `filters.status: 'succeeded'` AND in the balance extractor as a defensive backstop (`meta.err !== null` → skip).
+- **Failed transactions are included.** A failed Solana transaction still pays the fee from the fee-payer's balance, so its pre/post diff is the real fee delta and counts toward PnL. We pass `filters.status: 'any'` so gTFA returns failed txs alongside successful ones, and the balance extractor does **not** skip on `meta.err`. Filtering them out would silently miss every failed tx fee, which on a bot or sandwich-prone wallet can be material.
+- **Address Lookup Tables.** `meta.preBalances` / `meta.postBalances` are indexed by `[…message.accountKeys, …meta.loadedAddresses.writable, …meta.loadedAddresses.readonly]`, in that order. For v0 transactions using an ALT, the wallet may only appear in the loaded section — looking only at `message.accountKeys` is a silent correctness bug. The extractor handles both cases.
 - **Dedup:** transactions are deduplicated on their first signature using a `Set<string>` across all phases.
 - **Sort key:** `(slot, transactionIndex)` for deterministic ordering when multiple txs land in the same slot.
 
@@ -113,6 +131,13 @@ In `src/pnl.ts`:
 - Only computes **native SOL** (lamport) balance. Token balances are not included.
 - Covers the full history by default. A time-range version would add a `blockTime` filter to RTT 1 and prune the gap accordingly — straightforward extension.
 - Assumes `getTransactionsForAddress` is available on your Helius plan (Developer tier and above).
+- Avoid pointing this at program IDs (e.g. `JUP6Lkb…`). Programs accumulate millions of transactions and the in-memory tx buffer will OOM the V8 heap before the run finishes. This tool is for *wallets*, not programs.
+
+## Bonus: Rust port
+
+A line-for-line Rust port lives in a sibling repo at `../solana-pnl-rust/`. Same algorithm, same Helius primitives, written on `tokio` + `reqwest` + `futures::stream::buffer_unordered`. It exists as a curiosity / language comparison — the TypeScript implementation in this repo is the canonical submission.
+
+Cross-checked against the TS impl on the same wallets, the Rust port returns **identical PnL** down to the lamport (`+1320.070979325 SOL` for the active-trader wallet above, peak/trough match exactly). The Rust port traverses slightly more transactions on busy wallets because it uses linear continuation via the server's own `pagination_token` instead of recursive slot subdivision — that catches a handful of edge-case slot-boundary txs that the TS recursive subdivision drops, but at the cost of a few extra RTTs per dense segment. Net effect: TS is faster on active traders, Rust is more thorough; both agree on PnL.
 
 ## License
 

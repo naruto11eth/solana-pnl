@@ -19,20 +19,18 @@ interface TestCase {
   address: string;
 }
 
-// Replace these with whatever addresses you want to benchmark against.
-// The labels are just for readability in the output.
+// Two real wallets that exercise the two ends of the algorithm. Avoid
+// program IDs (e.g. JUP6Lkb…) — those have millions of txs and OOM the
+// V8 heap before the run finishes; this tool measures *wallet* PnL, not
+// program activity.
 const DEFAULT_CASES: TestCase[] = [
   {
-    label: 'Jupiter v6 program (busy)',
-    address: 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',
-  },
-  {
-    label: 'Random wallet (sparse)',
-    address: '9ogeCJhwdQ3hLbhSqTterv5nWeetnu9Z2LxjWuN6krhq',
-  },
-  {
-    label: 'Another wallet (periodic)',
+    label: 'Periodic wallet (sparse — RTT 1 short-circuit)',
     address: '8KfwxV1Bfx5uLHs7BAmMGucauhCDDF3MzSaZwUQ5CvFz',
+  },
+  {
+    label: 'Active trader (busy — full RTT 2 fan-out)',
+    address: '9ogeCJhwdQ3hLbhSqTterv5nWeetnu9Z2LxjWuN6krhq',
   },
 ];
 
