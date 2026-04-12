@@ -142,7 +142,11 @@ const BASE_OPTS: GtfaParams = {
   commitment: 'confirmed',
   encoding: 'json',
   maxSupportedTransactionVersion: 0,
-  filters: { status: 'succeeded' },
+  // status: 'any' so failed transactions are included in the result set.
+  // A failed Solana transaction still pays the fee from the fee-payer's
+  // balance, so its pre/post diff is the fee delta and counts toward PnL.
+  // Filtering to 'succeeded' would silently miss every failed tx's fee.
+  filters: { status: 'any' },
 };
 
 async function gtfa(address: string, opts: GtfaParams): Promise<GtfaResult> {
@@ -297,7 +301,11 @@ function extractBalancePoint(
   tx: TxEntry,
   address: string,
 ): BalancePoint | null {
-  if (tx.meta.err) return null;
+  // NOTE: do not skip txs with `meta.err` set. A failed transaction still
+  // debits the fee from the fee-payer's balance, so its pre/post diff is
+  // the real fee delta and contributes to PnL. Skipping failed txs here
+  // would produce a wrong total on any wallet that retries (bots,
+  // arbitrage, anything routing through Jupiter that occasionally misses).
 
   // Solana's pre/postBalances arrays are indexed by
   //   [static_account_keys, loaded_writable, loaded_readonly]
