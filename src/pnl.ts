@@ -27,7 +27,22 @@ import { rpcCall } from './rpc.js';
 // ----------------------------------------------------------------------------
 
 const PAGE_LIMIT = 100;
-const INITIAL_SEGMENTS = 16;
+
+/**
+ * Number of parallel segments to fire for the RTT 2 fan-out.
+ *
+ * Sized to match the shared HTTP Agent's `maxSockets` so the very first wave
+ * fully saturates the connection pool instead of ramping up gradually through
+ * recursive subdivision. Higher = more parallelism on busy wallets, more
+ * wasted (empty) calls on medium wallets that didn't short-circuit RTT 1.
+ *
+ * Tradeoff is intentionally biased toward latency over credit cost: a
+ * competition-grade indexer should burn credits to win the latency race, and
+ * any wallet sparse enough to make 128 segments wasteful will short-circuit
+ * in RTT 1 anyway and never reach this code.
+ */
+const INITIAL_SEGMENTS = 128;
+
 const MAX_SUBDIVISION_DEPTH = 8;
 /**
  * Minimum slot-range width below which we stop subdividing and fall back to
@@ -179,6 +194,14 @@ export async function computePnl(address: string): Promise<PnlResult> {
     return buildResult(address, collected, t0, rttPhases, 0);
   }
 
+  // Fan out into INITIAL_SEGMENTS parallel slot windows, sized to fully
+  // saturate the HTTP Agent's socket pool on the very first wave. We tried an
+  // adaptive count based on RTT 1 density estimates and it under-segmented
+  // busy wallets — the first/last 100 txs of an active wallet sample the
+  // sparser edges of its history, not the denser middle, so any density read
+  // from the edges is biased low. Hardcoding a high segment count is simpler
+  // and reliably wins on busy wallets at modest credit cost on medium ones.
+  // Sparse wallets short-circuit before this code runs.
   const segmentWidth = Math.max(
     1,
     Math.ceil((gapEnd - gapStart) / INITIAL_SEGMENTS),
