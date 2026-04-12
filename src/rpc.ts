@@ -13,6 +13,12 @@
 
 import { Agent, request, type RequestOptions } from 'node:https';
 import { URL } from 'node:url';
+import {
+  createBrotliDecompress,
+  createGunzip,
+  createInflate,
+} from 'node:zlib';
+import type { Readable } from 'node:stream';
 
 // Shared HTTPS Agent. The two settings that matter most:
 //
@@ -84,6 +90,11 @@ interface HttpResponse {
  * POST a JSON payload to the configured RPC endpoint and return the raw
  * response body as text. Uses the shared httpsAgent so concurrent calls
  * stay truly concurrent and warm sockets are reused across calls.
+ *
+ * Advertises gzip/brotli/deflate support via Accept-Encoding. Helius
+ * responds with `Content-Encoding: gzip` (or br) for any payload over a
+ * few KB, which on the busy-trader path drops wire bytes ~3-4× — this is
+ * by far the largest single client-side win we have available.
  */
 function httpsPostJson(
   payload: object,
@@ -99,21 +110,37 @@ function httpsPostJson(
       headers: {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(data).toString(),
+        'Accept-Encoding': 'br, gzip, deflate',
       },
       agent: httpsAgent,
       signal,
     };
 
     const req = request(options, (res) => {
+      const status = res.statusCode ?? 0;
+      const encoding = (res.headers['content-encoding'] ?? '').toLowerCase();
+
+      // Pick the matching decoder. Most responses come back gzip; brotli
+      // is preferred for static endpoints but Helius typically uses gzip
+      // for dynamic JSON. Identity (no header) means we read the body
+      // straight off the socket.
+      let stream: Readable;
+      if (encoding === 'br') {
+        stream = res.pipe(createBrotliDecompress());
+      } else if (encoding === 'gzip') {
+        stream = res.pipe(createGunzip());
+      } else if (encoding === 'deflate') {
+        stream = res.pipe(createInflate());
+      } else {
+        stream = res;
+      }
+
       const chunks: Buffer[] = [];
-      res.on('data', (chunk: Buffer) => chunks.push(chunk));
-      res.on('end', () => {
-        resolve({
-          status: res.statusCode ?? 0,
-          text: Buffer.concat(chunks).toString('utf8'),
-        });
+      stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+      stream.on('end', () => {
+        resolve({ status, text: Buffer.concat(chunks).toString('utf8') });
       });
-      res.on('error', reject);
+      stream.on('error', reject);
     });
 
     req.on('error', reject);
