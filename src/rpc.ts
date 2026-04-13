@@ -19,7 +19,6 @@ import {
   createInflate,
 } from 'node:zlib';
 import type { Readable } from 'node:stream';
-import { parserPool } from './parser-pool.js';
 
 // Shared HTTPS Agent. The two settings that matter most:
 //
@@ -182,13 +181,9 @@ export async function rpcCall<T>(
         // Non-retriable HTTP error — throw immediately
         throw new Error(`RPC HTTP ${status}: ${text.slice(0, 200)}`);
       } else {
-        // Hand large payloads to a worker thread so JSON.parse doesn't
-        // block the main event loop while 128 fan-out responses race in.
-        // Small payloads parse inline (the pool falls through under its
-        // size threshold).
         let body: JsonRpcResponse<T>;
         try {
-          body = await parserPool.parse<JsonRpcResponse<T>>(text);
+          body = JSON.parse(text) as JsonRpcResponse<T>;
         } catch {
           throw new Error(`Invalid JSON response: ${text.slice(0, 200)}`);
         }
