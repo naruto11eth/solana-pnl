@@ -365,3 +365,45 @@ Expected end-state for the busy 119,967-tx wallet after C1–C5:
 This is **~3×** the busy case from honest client-side work — and gets us within striking distance of what Levels 1–3 would deliver, except the asymptotic floor is still bound by raw bandwidth and not by data-structure choice.
 
 Beyond that, the next 10× requires going below the wire.
+
+---
+
+## Things I tried that didn't work
+
+These were honest experiments built and benchmarked end-to-end, then reverted because the data didn't support keeping them. Recording them so future work doesn't burn the same calories rediscovering the dead ends.
+
+### Worker-thread parallel JSON parse
+
+**Hypothesis**: `JSON.parse` on the main thread blocks the event loop while 128 fan-out responses race in. Spinning up `availableParallelism()-1` worker threads should parallelize the parse and unblock socket scheduling.
+
+**Built**: `src/parser-worker.ts` + `src/parser-pool.ts`, wired into `rpcCall`. Round-robin dispatch, 50 KB inline-vs-worker threshold.
+
+**Result**: ~6% slower on the busy case, sparse case unchanged.
+
+**Why**: The round trip is `main postMessage(text) → worker JSON.parse → worker postMessage(parsedObject) → main receives`. Step 3 is a **structured-clone** of the entire parsed object graph back to the main thread. For a 100-tx gTFA response that's ~6,000 nested objects, and the structured-clone walk is roughly the same cost as the original `JSON.parse`. So the savings of parallel parsing on N workers are eaten by the marshal cost of returning N parsed results. Workers would only pay off if the worker did the **downstream field extraction** before responding — i.e. shipped only `{slot, blockTime, sig, preBalance, postBalance, accountKeys}` per tx, not the full parsed body. That's a deeper refactor (the rpc layer would need to know about the PnL extraction shape), which is left as future work behind the dormant pool.
+
+**State**: Pool kept in tree behind `WORKER_THRESHOLD_BYTES = Infinity` so it never fires, with a comment explaining the finding.
+
+### Phase 1.5 — signatures-mode density probe (K=16)
+
+**Hypothesis**: The current density estimate uses linear interpolation between Phase 1's two boundary samples (asc tail and desc tail). That's a weak model on bursty wallets. Firing K=16 cheap signatures-mode probes (~225 bytes/tx, 21× smaller than full mode) at evenly-spaced slots across the gap should give a much better piecewise-linear estimate, which should let Phase 2's segmentation place equal-mass boundaries that better balance per-segment work.
+
+**Built**: New `probeDensity()` that fires K parallel sigs probes after Phase 1, plus a `buildPiecewiseDensitySegments()` that does an equal-mass split over the K+2 sample piecewise model (cumulative trapezoid integration, per-piece quadratic root-find for the boundary slot).
+
+**Result**: ~25% slower on the busy case (5.7s → 7.0s). Phase 1.5 itself was cheap (~213 ms) but Phase 2 ballooned because the new segment widths were *worse*.
+
+**Why**: The probes are tiny samples (100 sigs each), so individual density readings have high variance. Local readings ranged from `0.0001 tx/slot` to `0.007 tx/slot` — a 70× range — over the same wallet's gap. Equal-mass splits on a noisy density curve produce **pathological segment widths**: the busy run had segments ranging from 131k slots to 3.9M slots, a 30× ratio. The widest segment ended up holding ~4,000 actual txs (vs the equal-mass target of ~916), which became the new straggler and dominated total time. The total-mass estimate from the probes was actually quite accurate (117k vs ~120k actual), but using that mass to *place segment boundaries* was the wrong move — load balancing under noise needs smoothing, not raw equal-mass cuts. A version of this that smooths the density samples (3-point moving average, density clamping, or a global max-segment-width cap) might salvage the idea, but I ran out of confidence that the noise model was tractable enough to be worth more iterations.
+
+**State**: Reverted. The simpler 2-sample linear estimate from Phase 1 boundaries (committed in `b0f8ea2`) is the operating point because it produces *smoother* segment widths that empirically perform better even though the model is less accurate.
+
+### Embedded wide-prewarm (126 sockets in parallel with Phase 1)
+
+**Hypothesis**: Phase 2 fires 128 segments simultaneously but the bench prewarm only opens 2 sockets, so the first measured run pays cold-TLS handshake on 126 of them. Embedding `prewarm(126)` inside `computePnl` and firing it in parallel with Phase 1 should warm the entire pool by the time Phase 2 starts, with zero added wall time (Phase 1 takes longer than 126 cheap getHealth calls anyway).
+
+**Built**: `prewarm(126).catch(() => undefined)` fired before the asc/desc Promise.all, awaited after.
+
+**Result**: Both sparse and busy regressed. Sparse +120 ms p50, busy +1300 ms p50.
+
+**Why** (best guess): The 126 prewarm calls compete with the 2 Phase 1 calls for the same 128-slot agent pool. Even though the in-flight count is exactly at the cap, the agent's FIFO scheduling appears to delay the Phase 1 calls behind the prewarm queue, and the prewarm responses don't release sockets back to the pool until their full bodies are read. Phase 2 then starts with sockets that are still mid-release. The clean fix is probably an out-of-band prewarm path (separate agent, or cheap calls bypassing the connection pool entirely) — not worth the complexity.
+
+**State**: Reverted. The bench-level `prewarm(2)` in `bench/run.ts` is the operating point.
