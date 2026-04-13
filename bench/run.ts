@@ -71,10 +71,10 @@ async function main(): Promise<void> {
   console.log('');
 
   // Pre-warm the connection pool so run 1 doesn't pay the cold-start TLS
-  // handshake. Without this, the first measured run is consistently slower
-  // than the rest and drags the average up. The 2 sockets we open match
-  // the typical RTT 1 wave width (asc + desc bidirectional probe).
-  await prewarm(2);
+  // handshake. Two sockets aren't enough — the first busy run still pays
+  // 126 cold handshakes during the Phase 2 fan-out. 32 here amortizes
+  // that across the run-1 startup without overwhelming the agent.
+  await prewarm(32);
 
   const allLatencies: number[] = [];
 
