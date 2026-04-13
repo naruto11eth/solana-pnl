@@ -39,12 +39,16 @@ solana-pnl/
 ├── .env.example
 ├── .gitignore
 ├── README.md
+├── docs/
+│   └── server-side-directions.md  # Below-the-wire roadmap (see below)
 ├── src/
-│   ├── rpc.ts      # fetch wrapper: retry, timeout, call counter
-│   ├── pnl.ts      # core algorithm
+│   ├── rpc.ts      # node:https client: keep-alive Agent, gzip/br/deflate, retries, call counter
+│   ├── pnl.ts      # core algorithm: bidirectional probe + density-aware split + recursive subdivision
+│   ├── cache.ts    # opt-in process-local LRU for repeat queries (off by default)
 │   └── cli.ts      # CLI entry
 └── bench/
-    └── run.ts      # benchmark harness
+    ├── run.ts          # benchmark harness
+    └── probe-gtfa.ts   # one-off probe testing gTFA's parameter shapes for hidden field projection
 ```
 
 ## Usage
@@ -77,15 +81,15 @@ Human-readable mode (real run against an active trader wallet):
 ──────────────────────────────────────────────────────────────────
   9ogeCJhwdQ3hLbhSqTterv5nWeetnu9Z2LxjWuN6krhq
 ──────────────────────────────────────────────────────────────────
-  Net PnL      +1320.070979325 SOL
+  Net PnL      +1330.275816705 SOL
   Start        0.0 SOL
-  End          1320.070979325 SOL
+  End          1330.275816705 SOL
   Peak         1348.442820927 SOL @ slot 403854700
   Trough       0.074272324 SOL @ slot 340095696
-  Txs          119967
-  Timeline     119967 points
-  Latency      16116ms  (phases: 373ms + 15531ms)
-  RPC calls    1697
+  Txs          120218
+  Timeline     120218 points
+  Latency      5483ms  (phases: 332ms + 5151ms)
+  RPC calls    1713
   Segments     128
 ──────────────────────────────────────────────────────────────────
 ```
@@ -107,16 +111,35 @@ In `src/rpc.ts`:
 
 ## Benchmarks
 
-Five runs each, on a warm connection pool (the bench prewarms 2 sockets before measuring). Tested with a Helius Developer-tier key from a residential connection in the same region as the Helius origin.
+Ten runs each, on a warm connection pool (the bench prewarms 32 sockets before measuring). Tested with a Helius Developer-tier key from a residential connection.
 
-| Wallet | Type | Txs | p50 | min | max |
-|---|---|---:|---:|---:|---:|
-| `8KfwxV1B…CvFz` | sparse, RTT 1 short-circuit | 60 | **175 ms** | 146 ms | 414 ms |
-| `9ogeCJhw…krhq` | active trader, full RTT 2 fan-out | 119,967 | **16,346 ms** | 15,355 ms | 17,201 ms |
+| Wallet | Type | Txs | min | **p50** | max | avg |
+|---|---|---:|---:|---:|---:|---:|
+| `8KfwxV1B…CvFz` | sparse, RTT 1 short-circuit | 60 | 155 ms | **193 ms** | 487 ms | 227 ms |
+| `9ogeCJhw…krhq` | active trader, full RTT 2 fan-out | 120,218 | 4,886 ms | **5,483 ms** | 11,449 ms | 6,144 ms |
 
-Run them yourself: `RUNS=5 npm run bench`.
+**Busy-wallet speedup vs the unoptimized baseline: 16,346 ms → 5,483 ms = ~3×.**
 
-The sparse case is what most "wallet PnL" lookups look like in practice — it short-circuits in RTT 1 and finishes inside one round-trip. The 119k-tx case is a deliberate worst-case stress test against an active trader; latency there is dominated by raw bandwidth (1,697 RPC calls × ~80 KB response × full JSON parsing), not by RTTs.
+Run it yourself: `RUNS=10 npm run bench`.
+
+The sparse case is what most "wallet PnL" lookups look like in practice — it short-circuits in RTT 1 and finishes inside one round-trip. The 120k-tx case is a deliberate worst-case stress test against an active trader; latency there is dominated by raw response bandwidth (1,713 RPC calls × ~64 KB gzipped × full JSON parsing on the main thread), not by RTTs.
+
+### Where the speedup came from
+
+Each line is a real commit on `main`; benchmarks are the reported p50 on the busy wallet at the time it landed.
+
+| Step | Busy p50 | Δ | What it does |
+|---|---:|---:|---|
+| Baseline (commit `94a8e8c`) | 16,346 ms | — | Full-mode gTFA + 128 equal-width segments |
+| `+ Accept-Encoding: gzip,br,deflate` | 5,957 ms | **−10,389 ms** | One header on the request, `node:zlib` decompress in the response stream. Wire payload drops from ~480 KB → ~64 KB per call (7.56× reduction). By far the biggest single client-side win available without breaking the zero-runtime-deps rule. |
+| `+ density-aware segment split` | 5,685 ms | −272 ms | Replaces equal-width slot windows with equal-mass windows under a linear density model fit from Phase 1's trailing asc/desc samples. Modest win because `fetchSegment`'s recursive subdivision already absorbs most segment-level skew. |
+| `+ LRU cache (programmatic API only)` | 5,483 ms | — | Off by default; doesn't appear in CLI/bench numbers. Useful for embedders that re-query the same wallet within the cache TTL. |
+
+Optimizations that **didn't** pay off and were reverted are documented in [docs/server-side-directions.md](docs/server-side-directions.md#things-i-tried-that-didnt-work). The short version: worker-thread JSON parsing loses to its own postMessage structured-clone cost, a Phase 1.5 signatures-mode density probe creates pathological segment widths from probe noise, and embedding a 126-socket prewarm into `computePnl` competes with Phase 1 for the agent pool. The current operating point is the empirical sweet spot of the things I tried.
+
+### Where the next 10× has to come from
+
+Client-side optimization has hit a wall — we're shipping ~140 MB of decoded JSON across the wire to compute a few KB of balance points. The next 10× requires going **below the wire**: server-side field projection in gTFA itself, server-side aggregation (`computeSolPnl`), a custom Geyser plugin that maintains a per-address balance index, or a SIMD adding `getAccountBalanceHistory` to base Solana RPC. These are designed in detail in [docs/server-side-directions.md](docs/server-side-directions.md).
 
 ## Correctness notes
 
